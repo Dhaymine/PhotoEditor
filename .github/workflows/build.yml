@@ -1,0 +1,64 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_ios:
+        description: "Also build iOS (unsigned; iOS engine not written yet)"
+        type: boolean
+        default: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: bash tools/bootstrap_platforms.sh
+      - run: flutter pub get
+      # Errors fail the build; tighten to fatal warnings once the code is clean.
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - run: flutter test
+
+  android:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: bash tools/bootstrap_platforms.sh
+      - run: flutter pub get
+      # Release builds are signed with the debug key by the default template,
+      # so the APK is installable for testing. Not for store upload.
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: masking-editor-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+  ios:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_ios }}
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: bash tools/bootstrap_platforms.sh
+      - run: flutter pub get
+      - run: flutter build ios --release --no-codesign
