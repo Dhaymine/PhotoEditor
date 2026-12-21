@@ -49,7 +49,8 @@ void main() {
     expect((await store.load(p.id)).original, p.original);
 
     store.originalFile(p).writeAsBytesSync([9]);
-    expect(() => store.load(p.id), throwsStateError);
+    // Await, so the temp folder is not deleted while load() is still running.
+    await expectLater(store.load(p.id), throwsStateError);
     tmp.deleteSync(recursive: true);
   });
 }
