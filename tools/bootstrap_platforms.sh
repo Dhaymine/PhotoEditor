@@ -16,7 +16,11 @@ fi
 rm -f test/widget_test.dart
 
 # Android: min SDK 29 (ImageDecoder, modern GLES drivers).
-GRADLE=$(ls android/app/build.gradle.kts android/app/build.gradle 2>/dev/null | head -1)
+if [ -f android/app/build.gradle.kts ]; then
+  GRADLE=android/app/build.gradle.kts
+else
+  GRADLE=android/app/build.gradle
+fi
 sed -i 's/flutter\.minSdkVersion/29/' "$GRADLE"
 
 # Android: install native engine into the app's package directory.
