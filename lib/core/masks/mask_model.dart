@@ -5,6 +5,8 @@ library;
 
 import 'dart:ui' show Offset;
 
+import 'mask_adjustments.dart';
+
 enum MaskOp { add, subtract, intersect }
 
 /// The shader evaluates at most this many components per mask.
@@ -304,12 +306,16 @@ class MaskModel {
     required this.name,
     this.enabled = true,
     this.components = const [],
+    this.adjustments = const MaskAdjustments(),
   });
 
   final String id;
   final String name;
   final bool enabled;
   final List<MaskComponent> components;
+
+  /// Local adjustments applied through this mask's grayscale map.
+  final MaskAdjustments adjustments;
 
   BrushComponent? get brush {
     for (final c in components) {
@@ -326,13 +332,18 @@ class MaskModel {
     return null;
   }
 
-  MaskModel copyWith(
-          {String? name, bool? enabled, List<MaskComponent>? components}) =>
+  MaskModel copyWith({
+    String? name,
+    bool? enabled,
+    List<MaskComponent>? components,
+    MaskAdjustments? adjustments,
+  }) =>
       MaskModel(
         id: id,
         name: name ?? this.name,
         enabled: enabled ?? this.enabled,
         components: components ?? this.components,
+        adjustments: adjustments ?? this.adjustments,
       );
 
   /// Replace the component with the same id, or append it.
@@ -355,6 +366,7 @@ class MaskModel {
         'name': name,
         'enabled': enabled,
         'components': components.map((c) => c.toJson()).toList(),
+        'adjustments': adjustments.toJson(),
       };
 
   factory MaskModel.fromJson(Map<String, dynamic> j) => MaskModel(
@@ -365,5 +377,8 @@ class MaskModel {
             .map((e) =>
                 MaskComponent.fromJson(Map<String, dynamic>.from(e as Map)))
             .toList(growable: false),
+        adjustments: MaskAdjustments.fromJson(j['adjustments'] == null
+            ? null
+            : Map<String, dynamic>.from(j['adjustments'] as Map)),
       );
 }

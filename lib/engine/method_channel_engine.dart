@@ -4,11 +4,9 @@ import 'package:flutter/services.dart';
 
 import 'engine_api.dart';
 
-/// Dart side of the native bridge.
-///
-/// Channel `masking_editor/engine` is implemented by the iOS (Swift/Metal)
-/// and Android (Kotlin/GLES) plugins. Brush-point batches in Phase 2 will use
-/// FFI instead of this channel to avoid per-event message overhead.
+/// Dart side of the native bridge. Channel `masking_editor/engine` is
+/// implemented by the Android plugin (iOS comes later). Calls are applied
+/// natively in the order they are sent.
 class MethodChannelEngine implements RenderEngine {
   static const _ch = MethodChannel('masking_editor/engine');
 
@@ -41,19 +39,36 @@ class MethodChannelEngine implements RenderEngine {
   }
 
   @override
-  void setMaskState(MaskRenderState s) {
-    _ch.invokeMethod('setMaskState', {
-      'components': [for (final c in s.components) c.toEngine()],
+  void setScene(SceneState s) {
+    _ch.invokeMethod('setScene', {
+      'masks': [
+        for (final m in s.masks)
+          {
+            'id': m.id,
+            'components': [for (final c in m.components) c.toEngine()],
+            'adj': m.adjustments.toEngine(),
+          }
+      ],
+      'overlayId': s.overlayMaskId,
+      'overlayComponents': [for (final c in s.overlayComponents) c.toEngine()],
       'overlay': s.overlayOpacity,
       'showOverlay': s.showOverlay,
     });
   }
 
   @override
-  void beginStroke(
-      {required bool erase, required double opacity, required double feather}) {
-    _ch.invokeMethod('beginStroke',
-        {'erase': erase, 'opacity': opacity, 'feather': feather});
+  void beginStroke({
+    required String maskId,
+    required bool erase,
+    required double opacity,
+    required double feather,
+  }) {
+    _ch.invokeMethod('beginStroke', {
+      'maskId': maskId,
+      'erase': erase,
+      'opacity': opacity,
+      'feather': feather,
+    });
   }
 
   @override
@@ -72,8 +87,13 @@ class MethodChannelEngine implements RenderEngine {
   }
 
   @override
-  void clearBrush() {
-    _ch.invokeMethod('clearBrush');
+  void clearBrush(String maskId) {
+    _ch.invokeMethod('clearBrush', {'maskId': maskId});
+  }
+
+  @override
+  void dropBrush(String maskId) {
+    _ch.invokeMethod('dropBrush', {'maskId': maskId});
   }
 
   @override

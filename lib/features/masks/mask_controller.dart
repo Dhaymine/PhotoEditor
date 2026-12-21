@@ -4,12 +4,19 @@ import 'dart:ui';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/masks/dab_generator.dart';
+import '../../core/masks/mask_adjustments.dart';
 import '../../core/masks/mask_model.dart';
 import '../../core/project/project.dart';
 import '../../engine/engine_api.dart';
 import '../editor/editor_controller.dart';
 
 enum MaskTool { none, brush, radial, linear }
+
+enum PanelTab { mask, light, color }
+
+/// Each mask with a brush layer holds a GPU texture; keep the total bounded
+/// until mask management (Phase 5) adds smarter memory handling.
+const int kMaxMasks = 8;
 
 class BrushSettings {
   const BrushSettings({
@@ -42,6 +49,7 @@ const Object _keep = Object();
 class MaskToolState {
   const MaskToolState({
     this.tool = MaskTool.none,
+    this.tab = PanelTab.mask,
     this.brush = const BrushSettings(),
     this.overlayOpacity = 0.55,
     this.overlayVisible = true,
@@ -53,6 +61,7 @@ class MaskToolState {
   });
 
   final MaskTool tool;
+  final PanelTab tab;
   final BrushSettings brush;
   final double overlayOpacity;
   final bool overlayVisible;
@@ -66,6 +75,7 @@ class MaskToolState {
 
   MaskToolState copyWith({
     MaskTool? tool,
+    PanelTab? tab,
     BrushSettings? brush,
     double? overlayOpacity,
     bool? overlayVisible,
@@ -77,11 +87,13 @@ class MaskToolState {
   }) =>
       MaskToolState(
         tool: tool ?? this.tool,
+        tab: tab ?? this.tab,
         brush: brush ?? this.brush,
         overlayOpacity: overlayOpacity ?? this.overlayOpacity,
         overlayVisible: overlayVisible ?? this.overlayVisible,
-        activeMaskId:
-            identical(activeMaskId, _keep) ? this.activeMaskId : activeMaskId as String?,
+        activeMaskId: identical(activeMaskId, _keep)
+            ? this.activeMaskId
+            : activeMaskId as String?,
         selectedComponentId: identical(selectedComponentId, _keep)
             ? this.selectedComponentId
             : selectedComponentId as String?,
@@ -99,10 +111,11 @@ class MaskController extends StateNotifier<MaskToolState> {
   final Ref _ref;
 
   MaskModel? _transient;
+  bool _scrubHide = false; // hide the red overlay while scrubbing a slider
 
-  // What the engine's brush layer currently holds.
-  String? _syncedMaskId;
-  List<BrushStroke>? _syncedStrokes;
+  /// What the engine's brush layer holds for each mask id
+  /// (null = no brush layer). Identity comparison detects stale layers.
+  final Map<String, List<BrushStroke>?> _synced = {};
 
   // Brush gesture.
   DabGenerator? _gen;
@@ -137,7 +150,14 @@ class MaskController extends StateNotifier<MaskToolState> {
       effectiveMask?.component(state.selectedComponentId);
 
   // ---------- simple state ----------
-  void selectTool(MaskTool t) => state = state.copyWith(tool: t, notice: null);
+  void selectTool(MaskTool t) =>
+      state = state.copyWith(tool: t, tab: PanelTab.mask, notice: null);
+
+  /// Light/Color tabs disable the drawing tools so a stray touch on the photo
+  /// can't paint while you are adjusting.
+  void selectTab(PanelTab t) => state = state.copyWith(
+      tab: t, tool: t == PanelTab.mask ? state.tool : MaskTool.none, notice: null);
+
   void setBrush(BrushSettings b) => state = state.copyWith(brush: b);
   void setNewOp(MaskOp op) => state = state.copyWith(newOp: op);
 
@@ -158,42 +178,75 @@ class MaskController extends StateNotifier<MaskToolState> {
   }
 
   // ---------- engine sync ----------
-  void resetEngineCache() {
-    _syncedMaskId = null;
-    _syncedStrokes = null;
-  }
+  void resetEngineCache() => _synced.clear();
 
-  /// Pushes the effective mask to the GPU, replaying brush strokes only when
-  /// the engine's brush layer is out of date.
+  /// Pushes the whole scene to the GPU. Brush layers are replayed only for
+  /// masks whose stored strokes differ from what the engine holds.
   void syncEngine() {
     final img = _img;
     if (img == null) return;
-    final mask = effectiveMask;
-    final strokes = mask?.brush?.strokes;
-    final id = mask?.id;
-    if (_syncedMaskId != id || !identical(_syncedStrokes, strokes)) {
-      _engine.clearBrush();
-      if (strokes != null) {
-        for (final s in strokes) {
-          _replay(s);
-        }
+    final eff = effectiveMask;
+
+    final masks = <MaskModel>[...(_project?.graph.masks ?? const <MaskModel>[])];
+    if (eff != null) {
+      final i = masks.indexWhere((m) => m.id == eff.id);
+      if (i >= 0) {
+        masks[i] = eff;
+      } else {
+        masks.add(eff);
       }
-      _syncedMaskId = id;
-      _syncedStrokes = strokes;
     }
-    _engine.setMaskState(MaskRenderState(
-      components: (mask != null && mask.enabled) ? mask.components : const [],
+
+    final ids = masks.map((m) => m.id).toSet();
+    for (final id in _synced.keys.where((k) => !ids.contains(k)).toList()) {
+      if (_synced[id] != null) _engine.dropBrush(id);
+      _synced.remove(id);
+    }
+
+    for (final m in masks) {
+      final strokes = m.brush?.strokes;
+      final known = _synced.containsKey(m.id);
+      if (!known || !identical(_synced[m.id], strokes)) {
+        if (strokes == null) {
+          if (known && _synced[m.id] != null) _engine.dropBrush(m.id);
+        } else {
+          _engine.clearBrush(m.id);
+          for (final s in strokes) {
+            _replay(m.id, s);
+          }
+        }
+        _synced[m.id] = strokes;
+      }
+    }
+
+    _engine.setScene(SceneState(
+      masks: [
+        for (final m in masks)
+          if (m.enabled && m.components.isNotEmpty && !m.adjustments.isIdentity)
+            SceneMask(
+                id: m.id,
+                components: m.components,
+                adjustments: m.adjustments),
+      ],
+      overlayMaskId: eff?.id,
+      overlayComponents:
+          (eff != null && eff.enabled) ? eff.components : const [],
       overlayOpacity: state.overlayOpacity,
-      showOverlay: state.overlayVisible && mask != null,
+      showOverlay: state.overlayVisible && eff != null && !_scrubHide,
     ));
   }
 
-  void _replay(BrushStroke s) {
+  void _replay(String maskId, BrushStroke s) {
     final dabs = DabGenerator.generate(s, aspect);
-    _engine.beginStroke(erase: s.erase, opacity: s.opacity, feather: s.feather);
+    _engine.beginStroke(
+        maskId: maskId,
+        erase: s.erase,
+        opacity: s.opacity,
+        feather: s.feather);
     const chunk = 4096;
     for (var i = 0; i < dabs.length; i += chunk) {
-      _engine.addDabs(packDabs(dabs.sublist(i, math.min(i + chunk, dabs.length))));
+      _engine
+          .addDabs(packDabs(dabs.sublist(i, math.min(i + chunk, dabs.length))));
     }
     _engine.endStroke();
   }
@@ -204,6 +257,18 @@ class MaskController extends StateNotifier<MaskToolState> {
     if (existing != null) return existing;
     final n = (_project?.graph.masks.length ?? 0) + 1;
     return MaskModel(id: newId(), name: 'Mask $n');
+  }
+
+  bool _slotAvailable(MaskModel m) {
+    final p = _project;
+    if (p == null) return false;
+    final exists = p.graph.masks.any((x) => x.id == m.id);
+    if (!exists && p.graph.masks.length >= kMaxMasks) {
+      state = state.copyWith(
+          notice: 'Limit reached: at most $kMaxMasks masks for now.');
+      return false;
+    }
+    return true;
   }
 
   Future<void> _commitMask(MaskModel m) async {
@@ -289,6 +354,7 @@ class MaskController extends StateNotifier<MaskToolState> {
   // ---------- brush ----------
   void _brushStart(Offset uv) {
     var m = _baseMask();
+    if (!_slotAvailable(m)) return;
     if (m.brush == null) {
       if (!_hasRoom(m, newComponent: true)) return;
       m = m.upsert(BrushComponent(id: newId()));
@@ -296,14 +362,18 @@ class MaskController extends StateNotifier<MaskToolState> {
     _transient = m;
     state = state.copyWith(
         activeMaskId: m.id, selectedComponentId: m.brush!.id, bump: true);
-    syncEngine(); // replays brush if needed, BEFORE the stroke begins
+    syncEngine(); // creates/replays this mask's layer BEFORE the stroke begins
 
     final b = state.brush;
     _strokeSettings = b;
     _gen = DabGenerator(diameter: b.size, flow: b.flow, aspect: aspect);
     _pts = [StrokePoint(uv.dx, uv.dy)];
     _drawing = true;
-    _engine.beginStroke(erase: b.erase, opacity: b.opacity, feather: b.feather);
+    _engine.beginStroke(
+        maskId: m.id,
+        erase: b.erase,
+        opacity: b.opacity,
+        feather: b.feather);
     _engine.addDabs(packDabs(_gen!.add(uv)));
   }
 
@@ -324,18 +394,16 @@ class MaskController extends StateNotifier<MaskToolState> {
     );
     final mask = _transient!;
     final brush = mask.brush!;
-    final strokes = [...brush.strokes, stroke];
-    final next = mask.upsert(brush.copyWith(strokes: strokes));
+    final next = mask.upsert(brush.copyWith(strokes: [...brush.strokes, stroke]));
     // The GPU already holds this stroke: mark synced so no replay happens.
-    final committedBrush = next.brush!.strokes;
-    _syncedMaskId = next.id;
-    _syncedStrokes = committedBrush;
+    _synced[next.id] = next.brush!.strokes;
     await _commitMask(next);
   }
 
   // ---------- shapes ----------
   void _shapeBegin(Offset uv) {
     final base = _baseMask();
+    if (!_slotAvailable(base)) return;
     if (!_hasRoom(base, newComponent: true)) return;
     _shapeBase = base;
     _shapeStart = uv;
@@ -377,26 +445,28 @@ class MaskController extends StateNotifier<MaskToolState> {
   Future<void> _shapeEnd() async {
     final start = _shapeStart!;
     final t = _transient;
-    final comp = (t != null && t.component(_shapeId) != null)
+    var comp = (t != null && t.component(_shapeId) != null)
         ? t.component(_shapeId)!
         : _shapeFor(start, start, finalize: true);
-    var finalComp = comp;
-    // Finalize tiny drags with default sizes.
     if (comp is RadialComponent && comp.radiusX <= 0.004) {
-      finalComp = _shapeFor(start, start, finalize: true);
+      comp = _shapeFor(start, start, finalize: true);
     } else if (comp is LinearComponent && _distW(comp.start, comp.end) < 0.01) {
-      finalComp = _shapeFor(start, start, finalize: true);
+      comp = _shapeFor(start, start, finalize: true);
     }
-    final next = _shapeBase!.upsert(finalComp);
+    final next = _shapeBase!.upsert(comp);
     _shapeStart = null;
-    state = state.copyWith(selectedComponentId: finalComp.id);
+    state = state.copyWith(selectedComponentId: comp.id);
     await _commitMask(next);
   }
 
   // ---------- editing the selected component ----------
-  /// Call when a slider scrub begins.
+  /// Call when a slider scrub begins (shape or adjustment).
   void beginEdit() {
     _transient ??= effectiveMask;
+    if (state.tab != PanelTab.mask) {
+      _scrubHide = true;
+      syncEngine();
+    }
   }
 
   /// Live edit (GPU only). Commit with [endEdit].
@@ -407,10 +477,30 @@ class MaskController extends StateNotifier<MaskToolState> {
     _setTransient(m.upsert(change(c)));
   }
 
+  /// Live adjustment edit (GPU only). Commit with [endEdit].
+  void updateAdjustments(MaskAdjustments Function(MaskAdjustments) change) {
+    final m = effectiveMask;
+    if (m == null) return;
+    _setTransient(m.copyWith(adjustments: change(m.adjustments)));
+  }
+
   Future<void> endEdit() async {
+    _scrubHide = false;
     final t = _transient;
-    if (t == null) return;
+    if (t == null) {
+      syncEngine();
+      return;
+    }
     await _commitMask(t);
+  }
+
+  /// Reset a whole group of adjustments as one history step.
+  Future<void> resetAdjustments({required bool color}) async {
+    final m = effectiveMask;
+    if (m == null) return;
+    await _commitMask(m.copyWith(
+        adjustments:
+            color ? m.adjustments.resetColor() : m.adjustments.resetLight()));
   }
 
   Future<void> setSelectedOp(MaskOp op) async {

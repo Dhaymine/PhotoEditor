@@ -3,12 +3,13 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/masks/mask_adjustments.dart';
 import '../../core/masks/mask_math.dart';
 import '../../core/masks/mask_model.dart';
 import '../editor/editor_controller.dart';
 import 'mask_controller.dart';
 
-const double kPanelHeight = 252;
+const double kPanelHeight = 300;
 const _panelBg = Color(0xFF151517);
 const _dim = Color(0xFF8E8E93);
 
@@ -28,8 +29,11 @@ class MaskPanel extends ConsumerWidget {
       color: _panelBg,
       child: Column(
         children: [
-          _toolRow(st, c),
-          _componentRow(mask, st, c),
+          _tabRow(st, c),
+          if (st.tab == PanelTab.mask) ...[
+            _toolRow(st, c),
+            _componentRow(mask, st, c),
+          ],
           Expanded(
             child: ListView(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
@@ -41,33 +45,144 @@ class MaskPanel extends ConsumerWidget {
                         style: const TextStyle(
                             color: Colors.orangeAccent, fontSize: 12)),
                   ),
-                if (st.tool == MaskTool.brush)
-                  ..._brushControls(st, c)
-                else if (sel is RadialComponent)
-                  ..._radialControls(sel, c)
-                else if (sel is LinearComponent)
-                  ..._linearControls(sel, c)
-                else
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 8),
-                    child: Text(
-                        'Pick Brush, Radial or Linear, then touch the photo. '
-                        'Use two fingers to pan and zoom.',
-                        style: TextStyle(color: _dim, fontSize: 12)),
+                if (st.tab == PanelTab.light)
+                  ..._adjustmentControls(mask, c, color: false)
+                else if (st.tab == PanelTab.color)
+                  ..._adjustmentControls(mask, c, color: true)
+                else ...[
+                  if (st.tool == MaskTool.brush)
+                    ..._brushControls(st, c)
+                  else if (sel is RadialComponent)
+                    ..._radialControls(sel, c)
+                  else if (sel is LinearComponent)
+                    ..._linearControls(sel, c)
+                  else
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 8),
+                      child: Text(
+                          'Pick Brush, Radial or Linear, then touch the photo. '
+                          'Use two fingers to pan and zoom.',
+                          style: TextStyle(color: _dim, fontSize: 12)),
+                    ),
+                  ParamSlider(
+                    label: 'Overlay',
+                    value: st.overlayOpacity * 100,
+                    min: 0,
+                    max: 100,
+                    onChanged: (v) => c.setOverlay(opacity: v / 100),
                   ),
-                ParamSlider(
-                  label: 'Overlay',
-                  value: st.overlayOpacity * 100,
-                  min: 0,
-                  max: 100,
-                  onChanged: (v) => c.setOverlay(opacity: v / 100),
-                ),
+                ],
               ],
             ),
           ),
         ],
       ),
     );
+  }
+
+  Widget _tabRow(MaskToolState st, MaskController c) {
+    Widget tab(String label, PanelTab t) => TextButton(
+          onPressed: () => c.selectTab(t),
+          child: Text(label,
+              style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: st.tab == t ? FontWeight.w600 : FontWeight.normal,
+                  color: st.tab == t ? Colors.white : _dim)),
+        );
+    return SizedBox(
+      height: 44,
+      child: Row(
+        children: [
+          const SizedBox(width: 8),
+          tab('Mask', PanelTab.mask),
+          tab('Light', PanelTab.light),
+          tab('Color', PanelTab.color),
+          const Spacer(),
+          IconButton(
+            tooltip: 'New mask',
+            icon: const Icon(Icons.add_circle_outline),
+            onPressed: c.newMask,
+          ),
+          IconButton(
+            tooltip: st.overlayVisible ? 'Hide overlay' : 'Show overlay',
+            icon: Icon(st.overlayVisible
+                ? Icons.visibility
+                : Icons.visibility_off_outlined),
+            onPressed: () => c.setOverlay(visible: !st.overlayVisible),
+          ),
+          const SizedBox(width: 4),
+        ],
+      ),
+    );
+  }
+
+  /// Sliders for the active mask. Double-tap a label to reset that slider.
+  List<Widget> _adjustmentControls(MaskModel? mask, MaskController c,
+      {required bool color}) {
+    if (mask == null) {
+      return const [
+        Padding(
+          padding: EdgeInsets.symmetric(vertical: 12),
+          child: Text(
+              'Create a mask first (Mask tab), then adjust it here. '
+              'Adjustments only affect the selected area.',
+              style: TextStyle(color: _dim, fontSize: 12)),
+        ),
+      ];
+    }
+    final a = mask.adjustments;
+
+    Widget adj(String label, double value, double lo, double hi,
+        MaskAdjustments Function(MaskAdjustments, double) apply,
+        {int decimals = 0, double scale = 100}) {
+      return ParamSlider(
+        label: label,
+        value: value * scale,
+        min: lo,
+        max: hi,
+        decimals: decimals,
+        onStart: c.beginEdit,
+        onEnd: c.endEdit,
+        onChanged: (v) => c.updateAdjustments((x) => apply(x, v / scale)),
+        onReset: () async {
+          c.beginEdit();
+          c.updateAdjustments((x) => apply(x, 0));
+          await c.endEdit();
+        },
+      );
+    }
+
+    final reset = Align(
+      alignment: Alignment.centerRight,
+      child: TextButton(
+        onPressed: a.isIdentity ? null : () => c.resetAdjustments(color: color),
+        child: Text(color ? 'Reset color' : 'Reset light',
+            style: const TextStyle(fontSize: 12)),
+      ),
+    );
+
+    if (color) {
+      return [
+        adj('Saturation', a.saturation, -100, 100,
+            (x, v) => x.copyWith(saturation: v)),
+        reset,
+      ];
+    }
+    return [
+      adj('Exposure', a.exposure, -5, 5, (x, v) => x.copyWith(exposure: v),
+          decimals: 2, scale: 1),
+      adj('Brightness', a.brightness, -100, 100,
+          (x, v) => x.copyWith(brightness: v)),
+      adj('Contrast', a.contrast, -100, 100, (x, v) => x.copyWith(contrast: v)),
+      adj('Highlights', a.highlights, -100, 100,
+          (x, v) => x.copyWith(highlights: v)),
+      adj('Shadows', a.shadows, -100, 100, (x, v) => x.copyWith(shadows: v)),
+      adj('Whites', a.whites, -100, 100, (x, v) => x.copyWith(whites: v)),
+      adj('Blacks', a.blacks, -100, 100, (x, v) => x.copyWith(blacks: v)),
+      adj('Black Point', a.blackPoint, -100, 100,
+          (x, v) => x.copyWith(blackPoint: v)),
+      reset,
+    ];
   }
 
   Widget _toolRow(MaskToolState st, MaskController c) {
@@ -97,23 +212,6 @@ class MaskPanel extends ConsumerWidget {
           op('Add', MaskOp.add),
           op('Subtract', MaskOp.subtract),
           op('Intersect', MaskOp.intersect),
-          const SizedBox(width: 8),
-          Center(
-            child: IconButton(
-              tooltip: 'New mask',
-              icon: const Icon(Icons.add_circle_outline),
-              onPressed: c.newMask,
-            ),
-          ),
-          Center(
-            child: IconButton(
-              tooltip: st.overlayVisible ? 'Hide overlay' : 'Show overlay',
-              icon: Icon(st.overlayVisible
-                  ? Icons.visibility
-                  : Icons.visibility_off_outlined),
-              onPressed: () => c.setOverlay(visible: !st.overlayVisible),
-            ),
-          ),
         ],
       ),
     );
@@ -335,6 +433,7 @@ class ParamSlider extends StatelessWidget {
     required this.onChanged,
     this.onStart,
     this.onEnd,
+    this.onReset,
     this.decimals = 0,
   });
 
@@ -344,6 +443,7 @@ class ParamSlider extends StatelessWidget {
   final ValueChanged<double> onChanged;
   final VoidCallback? onStart;
   final VoidCallback? onEnd;
+  final VoidCallback? onReset;
 
   @override
   Widget build(BuildContext context) {
@@ -351,9 +451,13 @@ class ParamSlider extends StatelessWidget {
       height: 36,
       child: Row(
         children: [
-          SizedBox(
-              width: 66,
-              child: Text(label, style: const TextStyle(fontSize: 13))),
+          GestureDetector(
+            onDoubleTap: onReset,
+            behavior: HitTestBehavior.opaque,
+            child: SizedBox(
+                width: 78,
+                child: Text(label, style: const TextStyle(fontSize: 13))),
+          ),
           Expanded(
             child: SliderTheme(
               data: SliderTheme.of(context).copyWith(

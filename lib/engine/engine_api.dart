@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'dart:ui';
 
+import '../core/masks/mask_adjustments.dart';
 import '../core/masks/mask_model.dart';
 
 /// Result of opening an image in the native engine.
@@ -23,10 +24,9 @@ class EngineImageInfo {
   final String colorSpaceName;
 }
 
-/// View transform: maps image-normalized coordinates (0..1) to viewport
-/// pixels. Flutter owns gestures; the engine owns rendering. Mask geometry
-/// is always stored in image-normalized space, so it cannot drift when the
-/// view changes.
+/// View transform: maps image pixels to viewport pixels. Flutter owns
+/// gestures; the engine owns rendering. Mask geometry is always stored in
+/// image-normalized space, so it cannot drift when the view changes.
 class ViewTransform {
   const ViewTransform({
     required this.scale,
@@ -50,22 +50,41 @@ class ViewTransform {
       };
 }
 
-/// What the engine needs to draw the active mask's overlay.
-class MaskRenderState {
-  const MaskRenderState({
-    this.components = const [],
+/// One mask that changes pixels (enabled, non-identity adjustments).
+class SceneMask {
+  const SceneMask({
+    required this.id,
+    required this.components,
+    required this.adjustments,
+  });
+  final String id;
+  final List<MaskComponent> components;
+  final MaskAdjustments adjustments;
+}
+
+/// Everything the engine draws, other than the image and brush layers.
+/// Masks are applied in list order.
+class SceneState {
+  const SceneState({
+    this.masks = const [],
+    this.overlayMaskId,
+    this.overlayComponents = const [],
     this.overlayOpacity = 0.55,
     this.showOverlay = false,
   });
-  final List<MaskComponent> components;
+  final List<SceneMask> masks;
+
+  /// The mask whose selection is shown in red (display only, never exported).
+  final String? overlayMaskId;
+  final List<MaskComponent> overlayComponents;
   final double overlayOpacity;
   final bool showOverlay;
 }
 
-/// Contract implemented natively (Metal on iOS, GLES 3.1 on Android).
+/// Contract implemented natively (GLES on Android; Metal on iOS later).
 /// The engine is a stateless renderer of an edit graph; Dart owns state.
 abstract class RenderEngine {
-  /// Decode [path] (honoring ICC + EXIF), upload to GPU, return texture.
+  /// Decode [path] (honoring EXIF), upload to GPU, return texture.
   Future<EngineImageInfo> openImage(String path);
 
   /// Resize the output texture to the viewport (physical pixels).
@@ -74,20 +93,28 @@ abstract class RenderEngine {
   /// Update pan/zoom. Fire-and-forget; must not block the UI thread.
   void setViewTransform(ViewTransform t);
 
-  /// Show the unedited original (before/after). Phase 1: only state.
+  /// Show the image without any edits or overlay (before/after).
   void setShowOriginal(bool value);
 
-  /// Active mask (shapes are evaluated analytically in the shader).
-  void setMaskState(MaskRenderState state);
+  void setScene(SceneState state);
 
-  /// Brush layer. A stroke is: beginStroke, addDabs*, endStroke (or cancel).
-  /// Dabs are packed [x, y, radius, alpha] floats (see packDabs).
-  void beginStroke(
-      {required bool erase, required double opacity, required double feather});
+  /// Brush layers are per mask id. A stroke is: beginStroke, addDabs*,
+  /// endStroke (or cancelStroke). Dabs are packed [x, y, radius, alpha].
+  void beginStroke({
+    required String maskId,
+    required bool erase,
+    required double opacity,
+    required double feather,
+  });
   void addDabs(Float32List dabs);
   void endStroke();
   void cancelStroke();
-  void clearBrush();
+
+  /// Empty (and create if needed) the brush layer of [maskId].
+  void clearBrush(String maskId);
+
+  /// Free the brush layer of [maskId].
+  void dropBrush(String maskId);
 
   Future<void> close();
 }
